@@ -102,7 +102,24 @@ test("custom providers resolve model names and canonical identities without inhe
   };
   const firstParty = await discover();
   assert.equal(firstParty[id].reasoning, true);
-  assert.deepEqual(Object.keys(firstParty[id].variants), ["low", "high", "max"]);
+  assert.deepEqual(Object.keys(firstParty[id].variants), [
+    "low",
+    "high",
+    "max",
+  ]);
+
+  catalog = structuredClone(customProviderCatalog);
+  catalog["host-b"].models["weights-org/model-v1"] = {
+    id: "weights-org/model-v1",
+    name: "V2 host alias",
+    canonical_id: "other/model-v1",
+    capabilities: { reasoning: { supported: true } },
+  };
+  assert.equal(
+    (await discover())[id].reasoning,
+    false,
+    "v2 canonical ID conflicts",
+  );
 
   catalog = structuredClone(customProviderCatalog);
   catalog["host-b"].models["weights-org/model-v1"].canonical_model_id =
@@ -115,6 +132,21 @@ test("custom providers resolve model names and canonical identities without inhe
   const ambiguousFirstParty = await discover();
   assert.equal(ambiguousFirstParty[id].reasoning, false);
   assert.equal(ambiguousFirstParty[id].variants, undefined);
+
+  catalog = structuredClone(customProviderCatalog);
+  catalog.publisher.models.model.limit = { context: 1234, output: 1000 };
+  const active = await discover();
+  for (const key of ["model", "publisher/model"])
+    assert.equal(active[key].limit.context, 64000, "prefer the active alias");
+
+  catalog["host-a"].models["publisher/model"].canonical_model_id =
+    "other/model";
+  const conflict = await discover();
+  assert.equal(conflict["publisher/model"].reasoning, false);
+  assert.equal(conflict["publisher/model"].variants, undefined);
+  providerID = "host-a";
+  const direct = await discover();
+  assert.equal(direct["publisher/model"].status, "beta");
 });
 
 test("a unique cross-provider match supplies capabilities without host pricing or retirement", async () => {
@@ -213,6 +245,7 @@ test("maps models.dev reasoning_options effort values to variants", async () => 
               reasoning_options: [
                 { type: "effort", values: [" low ", "high", "", "  "] },
                 { type: "toggle" },
+                { type: "budget_tokens", min: -1, max: 32768 },
               ],
             },
           },

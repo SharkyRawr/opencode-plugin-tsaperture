@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { platform } from "node:process";
 import { tool } from "@opencode-ai/plugin";
+import { parseCatalogModel } from "./catalog.js";
 import { discoveryStatus } from "./discovery-status.js";
 // encodeURIComponent rejects route labels containing unpaired surrogates.
 const routeLabel = tool.schema.string().regex(/^\P{Surrogate}*$/u);
@@ -21,58 +22,20 @@ const apertureModel = tool.schema.looseObject({
     })
         .nullish(),
 });
-const catalogNumber = tool.schema.number().finite().nonnegative();
-const catalogCost = tool.schema.object({
-    input: catalogNumber,
-    output: catalogNumber,
-    cache_read: catalogNumber.optional(),
-    cache_write: catalogNumber.optional(),
+const apertureProvider = tool.schema.object({
+    id: routeLabel.trim().min(1),
+    compatibility: tool.schema
+        .record(tool.schema.string(), tool.schema.boolean())
+        .nullish()
+        .transform((value) => value ?? undefined),
 });
-const catalogModalities = tool.schema.array(tool.schema.enum(["text", "audio", "image", "video", "pdf"]));
-const catalogModel = tool.schema.object({
-    id: tool.schema.string(),
-    name: tool.schema.string(),
-    canonical_model_id: tool.schema.string().optional(),
-    family: tool.schema.string().optional(),
-    release_date: tool.schema.string().optional(),
-    attachment: tool.schema.boolean().optional(),
-    status: tool.schema.enum(["alpha", "beta", "deprecated"]).optional(),
-    cost: catalogCost
-        .extend({ context_over_200k: catalogCost.optional() })
-        .optional(),
-    limit: tool.schema
-        .object({
-        context: catalogNumber,
-        input: catalogNumber.optional(),
-        output: catalogNumber,
-    })
-        .optional(),
-    reasoning: tool.schema.boolean().optional(),
-    temperature: tool.schema.boolean().optional(),
-    tool_call: tool.schema.boolean().optional(),
-    modalities: tool.schema
-        .object({
-        input: catalogModalities,
-        output: catalogModalities,
-    })
-        .optional(),
-    interleaved: tool.schema
-        .union([
-        tool.schema.literal(true),
-        tool.schema.object({
-            field: tool.schema.enum(["reasoning_content", "reasoning_details"]),
-        }),
-    ])
-        .optional(),
-    reasoning_options: tool.schema
-        .array(tool.schema.object({
-        type: tool.schema.string(),
-        values: tool.schema.array(tool.schema.string()).optional(),
-        min: catalogNumber.optional(),
-        max: catalogNumber.optional(),
-    }))
-        .optional(),
-});
+function indexValue(index, key, value) {
+    const values = index.get(key);
+    if (values)
+        values.push(value);
+    else
+        index.set(key, [value]);
+}
 const catalogRecord = tool.schema.record(tool.schema.string(), tool.schema.unknown());
 const catalogProvider = tool.schema.object({
     id: tool.schema.string(),
@@ -103,88 +66,91 @@ function stripLookupTag(value) {
     const tagIndex = value.indexOf(":", value.lastIndexOf("/") + 1);
     return tagIndex === -1 ? value : value.slice(0, tagIndex);
 }
-function findProviderModel(provider, modelKeys) {
-    for (const key of modelKeys) {
-        const candidate = provider.models[key];
-        if (candidate) {
+function lookupKeys(id) {
+    const untagged = stripLookupTag(id);
+    return new Set([
+        id,
+        id.toLowerCase(),
+        untagged,
+        untagged.toLowerCase(),
+        normalizeModelLookup(untagged),
+        normalizeModelLookup(id),
+    ]);
+}
+function findProviderModel(provider, keys) {
+    for (const key of keys) {
+        const candidate = provider.models.get(key);
+        if (candidate)
             return candidate;
-        }
     }
-    const matches = Object.entries(provider.models).filter(([key]) => modelKeys.has(normalizeModelLookup(key)));
-    return matches.length === 1 ? matches[0][1] : undefined;
+    const matches = new Set([...keys].flatMap((key) => provider.normalized.get(key) ?? []));
+    return matches.size === 1 ? [...matches][0] : undefined;
 }
 function findModelsDevEntry(model, catalog, apertureProvider) {
-    if (!catalog) {
+    if (!catalog)
         return undefined;
-    }
-    const untaggedModelID = stripLookupTag(model.id);
-    const modelKeys = new Set([
-        model.id,
-        model.id.toLowerCase(),
-        untaggedModelID,
-        untaggedModelID.toLowerCase(),
-        normalizeModelLookup(untaggedModelID),
-        normalizeModelLookup(model.id),
-    ]);
-    const apertureProviderID = apertureProvider?.id ?? model.metadata?.provider?.id;
-    const modelsDevProviderID = apertureProviderID?.split("-x-", 1)[0];
-    const untaggedProviderID = modelsDevProviderID
-        ? stripLookupTag(modelsDevProviderID)
-        : undefined;
-    const provider = modelsDevProviderID
-        ? (catalog[modelsDevProviderID] ??
-            catalog[modelsDevProviderID.toLowerCase()] ??
-            (untaggedProviderID
-                ? (catalog[untaggedProviderID] ??
-                    catalog[untaggedProviderID.toLowerCase()])
-                : undefined))
-        : undefined;
-    if (provider) {
-        const candidate = findProviderModel(provider, modelKeys);
-        if (candidate) {
-            return { provider, model: candidate };
+    const keys = lookupKeys(model.id);
+    const providerID = apertureProvider?.id ?? model.metadata?.provider?.id?.trim();
+    const baseID = providerID?.split("-x-", 1)[0];
+    if (baseID) {
+        const untagged = stripLookupTag(baseID);
+        const provider = catalog.providers.get(baseID) ??
+            catalog.providers.get(baseID.toLowerCase()) ??
+            catalog.providers.get(untagged) ??
+            catalog.providers.get(untagged.toLowerCase());
+        if (provider) {
+            const match = findProviderModel(provider, keys);
+            if (match)
+                return { model: match };
         }
     }
-    // A namespaced ID can identify the publisher even when Aperture's provider is custom.
-    const separator = untaggedModelID.indexOf("/");
-    const publisher = catalog[untaggedModelID.slice(0, separator).toLowerCase()];
-    if (separator > 0 && publisher) {
-        const id = untaggedModelID.slice(separator + 1);
-        const candidate = findProviderModel(publisher, new Set([id, id.toLowerCase(), normalizeModelLookup(id)]));
-        if (candidate)
-            return { provider: publisher, model: candidate, inferred: true };
-    }
-    const exactMatches = [];
-    for (const provider of Object.values(catalog)) {
-        for (const [key, candidate] of Object.entries(provider.models)) {
-            if (modelKeys.has(key) || modelKeys.has(normalizeModelLookup(key))) {
-                exactMatches.push({ provider, model: candidate });
-            }
-        }
-    }
-    const uniqueMatch = exactMatches.length === 1
-        ? { ...exactMatches[0], inferred: true }
+    // A publisher prefix is evidence for an inferred match, not a route override.
+    const untagged = stripLookupTag(model.id);
+    const slash = untagged.indexOf("/");
+    const publisher = slash > 0
+        ? catalog.providers.get(untagged.slice(0, slash).toLowerCase())
         : undefined;
-    const canonicalIDs = new Set(exactMatches.flatMap(({ model }) => model.canonical_model_id ? [model.canonical_model_id] : []));
-    if (canonicalIDs.size !== 1)
-        return uniqueMatch;
-    const firstParty = exactMatches.filter(({ provider, model }) => model.canonical_model_id?.startsWith(`${provider.id}/`));
-    if (firstParty.length === 1)
-        return { ...firstParty[0], inferred: true };
-    const [canonicalID] = canonicalIDs;
-    const canonicalProvider = catalog[canonicalID.split("/", 1)[0]];
-    if (!canonicalProvider)
-        return uniqueMatch;
-    const publisherModelID = canonicalID.slice(canonicalID.indexOf("/") + 1);
-    const canonicalModel = findProviderModel(canonicalProvider, new Set([canonicalID, publisherModelID, normalizeModelLookup(publisherModelID)]));
-    if (canonicalModel)
-        return { provider: canonicalProvider, model: canonicalModel, inferred: true };
-    const canonicalModels = Object.values(canonicalProvider.models).filter((model) => model.canonical_model_id === canonicalID);
-    const activeModels = canonicalModels.filter((model) => model.status !== "deprecated");
-    const candidates = activeModels.length ? activeModels : canonicalModels;
-    if (candidates.length !== 1)
-        return uniqueMatch;
-    return { provider: canonicalProvider, model: candidates[0], inferred: true };
+    const published = publisher &&
+        findProviderModel(publisher, lookupKeys(untagged.slice(slash + 1)));
+    const matches = new Set([...keys].flatMap((key) => catalog.byModel.get(key) ?? []));
+    if (published)
+        matches.add(published);
+    const identities = new Set();
+    for (const match of matches) {
+        if (match.canonical_model_id)
+            identities.add(match.canonical_model_id);
+    }
+    if (identities.size > 1)
+        return undefined;
+    const unique = published ?? (matches.size === 1 ? [...matches][0] : undefined);
+    const fallback = unique && { model: unique, inferred: true };
+    const [canonicalID] = identities;
+    if (!canonicalID)
+        return fallback;
+    const separator = canonicalID.indexOf("/");
+    if (separator <= 0)
+        return fallback;
+    const owner = catalog.providers.get(canonicalID.slice(0, separator));
+    if (!owner)
+        return fallback;
+    const canonical = findProviderModel(owner, new Set([canonicalID, ...lookupKeys(canonicalID.slice(separator + 1))]));
+    if (canonical?.canonical_model_id &&
+        canonical.canonical_model_id !== canonicalID)
+        return undefined;
+    const aliases = owner.canonical.get(canonicalID) ?? [];
+    const active = aliases.filter((candidate) => candidate.status !== "deprecated");
+    const preferred = [
+        owner === publisher ? published : undefined,
+        findProviderModel(owner, keys),
+        canonical,
+    ].find((candidate) => candidate && candidate.status !== "deprecated");
+    const selected = preferred ?? (active.length === 1 ? active[0] : undefined);
+    if (selected)
+        return { model: selected, inferred: true };
+    if (active.length)
+        return undefined;
+    const retired = canonical ?? (aliases.length === 1 ? aliases[0] : undefined);
+    return retired ? { model: retired, inferred: true } : fallback;
 }
 function getApertureProtocol(compatibility) {
     if (compatibility?.openai_responses)
@@ -293,8 +259,8 @@ function getProviderSDKConfig(protocol, baseUrl, apiKey) {
 function getCatalogReasoningVariants(model) {
     const effort = model.reasoning_options?.find((option) => option.type === "effort");
     const values = effort?.values
-        ?.map((value) => value.trim())
-        .filter((value) => value.length > 0);
+        ?.map((value) => value?.trim() ?? "")
+        .filter((value) => value.length > 0 && value !== "null");
     if (!values || values.length === 0) {
         return undefined;
     }
@@ -457,7 +423,9 @@ async function waitForStableModels(baseUrl, apiKey, logger, { pollIntervalMs = S
                 providersDegraded: lastGoodProvidersDegraded,
             };
         }
-        await new Promise((r) => setTimeout(r, pollIntervalMs));
+        const delay = Math.min(pollIntervalMs, deadline - Date.now());
+        if (delay > 0)
+            await new Promise((r) => setTimeout(r, delay));
     }
     if (!sawSuccessfulFetch && lastError) {
         throw lastError;
@@ -469,17 +437,33 @@ async function waitForStableModels(baseUrl, apiKey, logger, { pollIntervalMs = S
     };
 }
 async function fetchDiscovery(baseUrl, apiKey, logger, timeoutMs) {
-    const { providers, degraded } = await fetchApertureProviders(baseUrl, apiKey, logger, timeoutMs);
-    const models = await fetchApertureModels(baseUrl, apiKey, logger, timeoutMs, providers);
-    return { models, providers, providersDegraded: degraded };
-}
-async function fetchApertureProviders(baseUrl, apiKey, logger, timeoutMs) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const [{ providers, degraded }, rows] = await Promise.all([
+            fetchApertureProviders(baseUrl, apiKey, logger, controller.signal),
+            fetchApertureModels(baseUrl, apiKey, logger, controller.signal),
+        ]);
+        const models = new Map();
+        for (const model of rows)
+            models.set(getModelProviderKey(model, providers), model);
+        return {
+            models: Array.from(models.values()),
+            providers,
+            providersDegraded: degraded,
+        };
+    }
+    finally {
+        clearTimeout(timer);
+        // A failed model request may have left provider discovery in progress.
+        controller.abort();
+    }
+}
+async function fetchApertureProviders(baseUrl, apiKey, logger, signal) {
     const url = `${baseUrl}/api/providers`;
     try {
         const response = await fetch(url, {
-            signal: controller.signal,
+            signal,
             headers: apiKey
                 ? {
                     Authorization: `Bearer ${apiKey}`,
@@ -490,27 +474,32 @@ async function fetchApertureProviders(baseUrl, apiKey, logger, timeoutMs) {
             logger.warn(`[TailscaleAperture] Aperture API request failed: GET /api/providers ${response.status} ${response.statusText}`);
             return { providers: new Map(), degraded: true };
         }
-        const providers = (await response.json());
-        return {
-            providers: new Map(providers.map((provider) => [provider.id, provider])),
-            degraded: false,
-        };
+        const rows = await response.json();
+        if (!Array.isArray(rows))
+            throw new Error("Invalid Aperture provider list");
+        const providers = new Map();
+        let skipped = 0;
+        for (const row of rows) {
+            const provider = apertureProvider.safeParse(row);
+            if (provider.success)
+                providers.set(provider.data.id, provider.data);
+            else
+                skipped++;
+        }
+        if (skipped)
+            logger.warn(`[TailscaleAperture] Skipped ${skipped} invalid Aperture provider entries`);
+        return { providers, degraded: skipped > 0 };
     }
     catch (error) {
         logger.warn("[TailscaleAperture] Aperture API request failed: GET /api/providers", error);
         return { providers: new Map(), degraded: true };
     }
-    finally {
-        clearTimeout(timer);
-    }
 }
-async function fetchApertureModels(baseUrl, apiKey, logger, timeoutMs, providers) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+async function fetchApertureModels(baseUrl, apiKey, logger, signal) {
     const url = `${baseUrl}/v1/models`;
     try {
         const response = await fetch(url, {
-            signal: controller.signal,
+            signal,
             headers: apiKey
                 ? {
                     Authorization: `Bearer ${apiKey}`,
@@ -524,18 +513,18 @@ async function fetchApertureModels(baseUrl, apiKey, logger, timeoutMs, providers
         const data = (await response.json()).data ?? [];
         if (!Array.isArray(data))
             throw new Error("Invalid Aperture model list");
-        const models = new Map();
+        const models = [];
         let skipped = 0;
         for (const row of data) {
             const model = apertureModel.safeParse(row);
             if (model.success)
-                models.set(getModelProviderKey(model.data, providers), model.data);
+                models.push(model.data);
             else
                 skipped++;
         }
         if (skipped)
             logger.warn(`[TailscaleAperture] Skipped ${skipped} invalid Aperture model entries`);
-        return Array.from(models.values());
+        return models;
     }
     catch (error) {
         if (!(error instanceof Error &&
@@ -544,9 +533,6 @@ async function fetchApertureModels(baseUrl, apiKey, logger, timeoutMs, providers
         }
         throw error;
     }
-    finally {
-        clearTimeout(timer);
-    }
 }
 function parseModelsDevCatalog(value, logger) {
     const root = catalogRecord.safeParse(value);
@@ -554,7 +540,10 @@ function parseModelsDevCatalog(value, logger) {
         logger.warn("[TailscaleAperture] Invalid Models.dev catalog; using model defaults");
         return undefined;
     }
-    const catalog = Object.create(null);
+    const catalog = {
+        providers: new Map(),
+        byModel: new Map(),
+    };
     let skipped = 0;
     for (const [providerID, value] of Object.entries(root.data)) {
         const provider = catalogProvider.safeParse(value);
@@ -562,15 +551,27 @@ function parseModelsDevCatalog(value, logger) {
             skipped++;
             continue;
         }
-        const models = Object.create(null);
+        const indexed = {
+            models: new Map(),
+            normalized: new Map(),
+            canonical: new Map(),
+        };
+        catalog.providers.set(providerID, indexed);
         for (const [modelID, value] of Object.entries(provider.data.models)) {
-            const model = catalogModel.safeParse(value);
-            if (model.success)
-                models[modelID] = model.data;
-            else
+            const model = parseCatalogModel(value);
+            if (!model) {
                 skipped++;
+                continue;
+            }
+            const normalized = normalizeModelLookup(modelID);
+            indexed.models.set(modelID, model);
+            indexValue(indexed.normalized, normalized, model);
+            if (model.canonical_model_id)
+                indexValue(indexed.canonical, model.canonical_model_id, model);
+            indexValue(catalog.byModel, normalized, model);
+            if (normalized !== modelID)
+                indexValue(catalog.byModel, modelID, model);
         }
-        catalog[providerID] = { ...provider.data, models };
     }
     if (skipped)
         logger.warn(`[TailscaleAperture] Skipped ${skipped} invalid Models.dev entries; using model defaults where needed`);
@@ -591,7 +592,10 @@ async function fetchModelsDevCatalog(url, logger, timeoutMs = MODELS_DEV_FETCH_T
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const baseUrl = url.replace(/\/+$/, "");
     try {
-        const response = await fetch(`${baseUrl}/api.json`, {
+        const endpoint = /\.json(?:[?#]|$)/i.test(baseUrl)
+            ? baseUrl
+            : `${baseUrl}/api.json`;
+        const response = await fetch(endpoint, {
             signal: controller.signal,
             headers: {
                 "User-Agent": "opencode-plugin-tsaperture",
@@ -612,13 +616,18 @@ async function fetchModelsDevCatalog(url, logger, timeoutMs = MODELS_DEV_FETCH_T
     }
 }
 async function loadModelsDevCatalog(config, logger) {
-    if (config.disableModelsDev || process.env.OPENCODE_DISABLE_MODELS_FETCH) {
+    if (config.disableModelsDev) {
         logger.info("[TailscaleAperture] Models.dev enrichment disabled");
         return undefined;
     }
     const path = config.modelsDevPath || process.env.OPENCODE_MODELS_PATH;
     if (path) {
         return readModelsDevCatalog(path, logger);
+    }
+    const disableFetch = process.env.OPENCODE_DISABLE_MODELS_FETCH?.trim();
+    if (disableFetch && /^(1|true|yes|on)$/i.test(disableFetch)) {
+        logger.info("[TailscaleAperture] Models.dev fetch disabled");
+        return undefined;
     }
     const url = config.modelsDevUrl ||
         process.env.OPENCODE_MODELS_URL ||
@@ -740,9 +749,9 @@ export const TailscaleAperturePlugin = async (input, options) => {
         tuiReady = true;
         void flushToasts();
     }
-    return createApertureHooks(options, logger, showMessage, markTuiReady);
+    return createApertureHooks(options, logger, "v1", showMessage, markTuiReady);
 };
-async function createApertureHooks(options, logger, showMessage = () => { }, markTuiReady = () => { }) {
+async function createApertureHooks(options, logger, host, showMessage = () => { }, markTuiReady = () => { }) {
     const fileConfig = await loadApertureConfig(logger);
     const rawBaseUrl = options?.baseUrl ||
         process.env.APERTURE_BASE_URL ||
@@ -799,7 +808,7 @@ async function createApertureHooks(options, logger, showMessage = () => { }, mar
             return;
         }
         providerMetadataWarningShown = true;
-        const message = "Aperture provider metadata could not be loaded. Models were registered in degraded mode; provider grouping or wire API selection may be less accurate.";
+        const message = "Some Aperture provider metadata is missing or invalid. Affected models may use the wrong protocol.";
         logger.warn(`[TailscaleAperture] ${message}`);
         showMessage("error", message);
     }
@@ -884,8 +893,19 @@ async function createApertureHooks(options, logger, showMessage = () => { }, mar
                     warnedModelsDevFallbacks.add(routeModelID);
                     logger.warn(`[TailscaleAperture] Model ${routeModelID} could not be matched to Models.dev specs; using conservative defaults`);
                 }
+                const merged = mergeModelConfig(modelDefaults.defaults, existingModel);
+                if (host === "v1" && merged.cost?.tiers) {
+                    // The v1 config schema only supports a single 200k context tier.
+                    const { tiers, ...cost } = merged.cost;
+                    const threshold = tiers.find((row) => row.tier.size === 200_000);
+                    if (threshold && !cost.context_over_200k) {
+                        const { tier: _, ...prices } = threshold;
+                        cost.context_over_200k = prices;
+                    }
+                    merged.cost = cost;
+                }
                 modelsObj[model.id] = {
-                    ...mergeModelConfig(modelDefaults.defaults, existingModel),
+                    ...merged,
                     // Gemini builds its models/ resource path from the upstream model ID.
                     id: existingModel.id ??
                         (group.protocol === "gemini_generate_content"
@@ -912,23 +932,21 @@ async function createApertureHooks(options, logger, showMessage = () => { }, mar
     }
     async function loadModelsOnStartup() {
         try {
-            discoveredModels = await loadModels(false);
+            await loadModels(false);
             if (discoveredModels.length === 0) {
                 logger.warn("[TailscaleAperture] No models found");
                 showMessage("warning", `No Aperture models found at ${baseUrl}`);
-                return discoveredModels;
+                return;
             }
             logger.info(`[TailscaleAperture] Discovered ${discoveredModels.length} models from ${baseUrl}`);
             const providerGroupCount = countProviderGroups(discoveredModels);
             logger.info(`[TailscaleAperture] Registered ${providerGroupCount} Aperture provider groups for ${discoveredModels.length} discovered models`);
             showMessage("success", `Registered ${discoveredModels.length} Aperture models across ${providerGroupCount} provider groups`);
-            return discoveredModels;
         }
         catch (error) {
             const errmsg = formatError(error);
             logger.error("[TailscaleAperture] Failed to register models:", error);
             showMessage("error", errmsg);
-            return undefined;
         }
     }
     const startupStartedAt = Date.now();
@@ -937,7 +955,7 @@ async function createApertureHooks(options, logger, showMessage = () => { }, mar
     const startupModels = (async () => {
         const startedAt = Date.now();
         try {
-            return await loadModelsOnStartup();
+            await loadModelsOnStartup();
         }
         finally {
             startupModelsDurationMs = Date.now() - startedAt;
@@ -950,7 +968,7 @@ async function createApertureHooks(options, logger, showMessage = () => { }, mar
             const catalog = await loadModelsDevCatalog(modelsDevConfig, logger);
             modelsDevCatalog = catalog;
             if (catalog) {
-                logger.info(`[TailscaleAperture] Loaded Models.dev catalog with ${Object.keys(catalog).length} providers`);
+                logger.info(`[TailscaleAperture] Loaded Models.dev catalog with ${catalog.providers.size} providers`);
             }
             return catalog;
         }
@@ -963,11 +981,9 @@ async function createApertureHooks(options, logger, showMessage = () => { }, mar
         config: async (config) => {
             const configWaitStartedAt = Date.now();
             try {
-                const [models] = await Promise.all([
-                    startupModels,
-                    startupModelsDevCatalog,
-                ]);
-                if (!models)
+                await Promise.all([startupModels, startupModelsDevCatalog]);
+                // A later tool refresh can recover from a failed startup.
+                if (!modelsLoaded)
                     return;
                 const configWaitDurationMs = Date.now() - configWaitStartedAt;
                 const startupDurationMs = Date.now() - startupStartedAt;
@@ -989,9 +1005,15 @@ async function createApertureHooks(options, logger, showMessage = () => { }, mar
         },
         "chat.headers": async ({ sessionID, model, message }, output) => {
             if (openCodeSessionProviderIDs.has(model.providerID)) {
-                output.headers["x-opencode-session"] = sessionID;
-                output.headers["x-opencode-request"] = message.id;
-                output.headers["x-opencode-client"] = openCodeClient;
+                const present = new Set(Object.keys(output.headers).map((name) => name.toLowerCase()));
+                for (const [name, value] of Object.entries({
+                    "x-opencode-session": sessionID,
+                    "x-opencode-request": message.id,
+                    "x-opencode-client": openCodeClient,
+                })) {
+                    if (!present.has(name))
+                        output.headers[name] = value;
+                }
             }
         },
         tool: {
@@ -1069,7 +1091,7 @@ export default {
         };
         let startupError = null;
         const config = {};
-        const configured = createApertureHooks(context.options, logger, (variant, message) => {
+        const configured = createApertureHooks(context.options, logger, "v2", (variant, message) => {
             if (variant === "error")
                 startupError = message;
         }).then((hooks) => hooks.config?.(config));
@@ -1109,36 +1131,87 @@ export default {
                     else
                         draft.settings = settings;
                 });
-                const effectivePackage = providers.get(providerID)?.provider.package ?? npm;
                 for (const [modelID, model] of Object.entries(provider.models ?? {})) {
                     const isNew = !providers.get(providerID)?.models.has(modelID);
                     providers.models.update(providerID, modelID, (draft) => {
-                        applyV2Model(draft, modelID, model, effectivePackage, isNew);
+                        const target = draft;
+                        applyV2Model(target, modelID, model, isNew);
                     });
                 }
             }
         });
+        const controller = new AbortController();
+        void followV2Variants(context, config, controller.signal).catch((error) => {
+            if (!controller.signal.aborted)
+                logger.error("[TailscaleAperture] Failed to register model variants", error);
+        });
         // Async discovery can finish after the host's initial provider batch has flushed.
         await context.provider.reload();
-        return () => status.dispose();
+        return () => {
+            controller.abort();
+            return status.dispose();
+        };
     },
 };
-function applyV2Model(model, modelID, config, npm, isNew) {
+// OpenCode installs user model overrides after plugin setup. Register the
+// variant transform after the provider batch so it sees the final SDK.
+async function followV2Variants(context, config, signal) {
+    const targets = Object.entries(config.provider ?? {}).flatMap(([providerID, provider]) => {
+        const definitions = provider.models ?? {};
+        return Object.entries(definitions)
+            .filter(([, model]) => model.variants)
+            .map(([id, model]) => ({ providerID, id, model }));
+    });
+    if (!targets.length)
+        return;
+    const register = () => context.model.transform((models) => {
+        for (const { providerID, id, model } of targets) {
+            if (!models.get(providerID, id))
+                continue;
+            const sdk = models.provider.get(providerID)?.provider.package;
+            models.update(providerID, id, (draft) => {
+                addV2Variants(draft, model, draft.package ?? sdk);
+            });
+        }
+    });
+    const updates = context.event.subscribe({
+        types: ["provider.updated"],
+        signal,
+    });
+    let registration;
+    try {
+        for await (const _ of updates) {
+            if (signal.aborted)
+                break;
+            // A config reload may have replaced the host's model transform.
+            const previous = registration;
+            registration = await register();
+            await previous?.dispose();
+        }
+    }
+    finally {
+        await registration?.dispose();
+    }
+}
+function applyV2Model(model, modelID, config, isNew) {
     if (isNew || model.modelID === modelID)
         model.modelID = config.id ?? modelID;
     if (isNew || model.name === modelID)
         model.name = config.name ?? modelID;
     model.family ??= config.family;
+    // OpenCode creates placeholder drafts even for a name-only config entry.
+    // Fill the default fields independently before user model overlays run.
+    const capabilities = model.capabilities;
+    if (isNew || capabilities.tools !== false)
+        capabilities.tools = config.tool_call ?? true;
+    const { input, output } = capabilities;
     if (isNew ||
-        (!model.capabilities.input.length && !model.capabilities.output.length)) {
-        model.capabilities = {
-            ...model.capabilities,
-            tools: config.tool_call ?? true,
-            input: config.modalities?.input ?? ["text"],
-            output: config.modalities?.output ?? ["text"],
-        };
-    }
-    model.capabilities.temperature ??= config.temperature;
+        !input.length ||
+        (input.length === 2 && input[0] === "text" && input[1] === "image"))
+        capabilities.input = [...(config.modalities?.input ?? ["text"])];
+    if (isNew || !output.length || (output.length === 1 && output[0] === "text"))
+        capabilities.output = [...(config.modalities?.output ?? ["text"])];
+    capabilities.temperature ??= config.temperature;
     model.limit = {
         context: (isNew ? config.limit?.context : model.limit.context) ||
             config.limit?.context ||
@@ -1153,28 +1226,27 @@ function applyV2Model(model, modelID, config, npm, isNew) {
     if (model.status === "deprecated")
         model.enabled = false;
     model.time.released ||= Date.parse(config.release_date ?? "") || 0;
-    const cost = config.cost;
-    if (isNew || !model.cost.length)
+    if (isNew || !model.cost.length) {
+        const cost = config.cost;
+        const tiers = cost?.tiers ?? [];
+        const rates = (row) => ({
+            input: row?.input ?? 0,
+            output: row?.output ?? 0,
+            cache: { read: row?.cache_read ?? 0, write: row?.cache_write ?? 0 },
+        });
         model.cost = [
-            {
-                input: cost?.input ?? 0,
-                output: cost?.output ?? 0,
-                cache: { read: cost?.cache_read ?? 0, write: cost?.cache_write ?? 0 },
-            },
-            ...(cost?.context_over_200k
-                ? [
-                    {
-                        tier: { type: "context", size: 200_000 },
-                        input: cost.context_over_200k.input,
-                        output: cost.context_over_200k.output,
-                        cache: {
-                            read: cost.context_over_200k.cache_read ?? 0,
-                            write: cost.context_over_200k.cache_write ?? 0,
-                        },
-                    },
-                ]
-                : []),
+            rates(cost),
+            ...tiers.map((row) => ({ ...rates(row), tier: { ...row.tier } })),
         ];
+        if (cost?.context_over_200k &&
+            !tiers.some((row) => row.tier.size === 200_000))
+            model.cost.push({
+                ...rates(cost.context_over_200k),
+                tier: { type: "context", size: 200_000 },
+            });
+    }
+}
+function addV2Variants(model, config, npm) {
     const existingVariants = new Set(model.variants.map((variant) => variant.id));
     model.variants.push(...Object.keys(config.variants ?? {})
         .filter((id) => !existingVariants.has(id))
@@ -1195,6 +1267,7 @@ function getV2ReasoningBody(npm, effort) {
         case "@ai-sdk/anthropic":
         case "@ai-sdk/google-vertex/anthropic":
         case "@opencode/ai/providers/anthropic":
+        case "@opencode/ai/providers/google-vertex/messages":
         case "@opencode/ai/providers/google-vertex-messages":
             return { output_config: { effort } };
         case "@ai-sdk/google":

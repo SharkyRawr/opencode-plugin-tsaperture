@@ -124,6 +124,7 @@ test("registers models in degraded mode when /api/providers fails", async () => 
 });
 
 test("surfaces a /v1/models HTTP error as a startup failure", async () => {
+  let recovered = false;
   const toasts = [];
   const logs = [];
   let discoveryFinished;
@@ -133,7 +134,9 @@ test("surfaces a /v1/models HTTP error as a startup failure", async () => {
   const restore = stubFetch({
     "aperture.example/api/providers": providers,
     "aperture.example/v1/models": () =>
-      Response.json({ error: "boom" }, { status: 500 }),
+      recovered
+        ? Response.json({ data: [{ id: "recovered" }] })
+        : Response.json({ error: "boom" }, { status: 500 }),
   });
   try {
     const plugin = await TailscaleAperturePlugin(
@@ -186,6 +189,13 @@ test("surfaces a /v1/models HTTP error as a startup failure", async () => {
           entry.message.includes("Failed to show opencode toast"),
       ),
     );
+    recovered = true;
+    const result = await plugin.tool.list_aperture_models.execute({
+      refresh: true,
+    });
+    assert.equal(JSON.parse(result).count, 1);
+    await plugin.config(config);
+    assert.equal(config.provider.aperture.models.recovered.id, "recovered");
   } finally {
     restore();
   }

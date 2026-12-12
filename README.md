@@ -4,6 +4,12 @@
 
 Automatically populate models from Tailscale Aperture.
 
+## v0.5.8 release notes
+
+- Updated dependencies and added runtime tests for OpenCode v1.19.6 and v2.5.1.
+- Added Models.dev v2 catalog support and improved matching for aliases and conflicting model IDs.
+- Fixed discovery recovery after startup failures and preserved custom request headers and per-model SDK overrides.
+
 ## v0.5.7 release notes
 
 - Pass the bare model ID to the Gemini SDK so streaming requests work through Aperture. OpenCode still lists the model under its discovered provider.
@@ -51,28 +57,25 @@ Automatically populate models from Tailscale Aperture.
 
 ## OpenCode compatibility
 
-The same package supports OpenCode v1 (1.4.0 or newer) and the new v2
-plugin API. The default export provides v1 `server` and v2 `setup` entry
-points; direct callers can still import the named `TailscaleAperturePlugin`
-function for v1. The v2 adapter targets `@opencode/plugin` 2.2.6.
-CI runs the runtime smoke test against the lockfile's OpenCode v1 binary
-(currently 1.19.5) and OpenCode CLI v2.2.0. These checks verify plugin loading
-and provider/model publication against a local mock Aperture endpoint; they
-do not exercise upstream inference. The declared supported range is
-OpenCode `^1.4.0 || ^2.0.0`; CI does not test every version in that range.
+The plugin targets the latest stable OpenCode v1 and v2 releases, currently
+`opencode-ai` 1.19.6 and `@opencode/cli` 2.5.1. Install either CLI. The default
+export provides the v1 `server` and v2 `setup` entry points. Direct v1 callers
+can also import the named `TailscaleAperturePlugin` function.
 
-OpenCode 2.2 resolves local plugin directories through their `package.json`
-exports. This package's root export supplies the server plugin; no separate
-`server` export is required. The v2 runtime smoke test loads the package root
-to exercise this resolution path.
+Local development and CI use the same two CLI versions from `pnpm-lock.yaml`.
+`pnpm test` checks plugin loading and model publication against a local mock
+Aperture endpoint, including package root resolution and per-model SDK
+overrides in v2. Set `OPENCODE_V2_BIN` to test an alternate v2 binary.
+These checks do not exercise upstream inference.
 
 Both entry points share model discovery, provider grouping, protocol selection,
 and Models.dev enrichment. V2 registers replayable provider transforms and maps
 limits, modalities, costs, release dates, and reasoning variants to its model
 schema, including the temperature-support capability. Existing catalog settings
 take precedence over discovery defaults.
-Effort variants use each protocol's wire format; they are not generated for
-Bedrock or custom SDKs, which have no common effort parameter.
+V2 publishes effort variants after OpenCode applies provider and model
+configuration. Each variant uses the selected model's SDK wire format.
+Bedrock and custom SDKs retain their configured variants without generated ones.
 
 Both versions show an error toast in the terminal UI if startup model discovery fails.
 OpenCode v2 also writes diagnostics to stderr. The two model lookup tools are v1-only.
@@ -160,7 +163,7 @@ You may need to favorite some models again after upgrading.
 
 ### Models.dev enrichment
 
-The plugin enriches Aperture's `/v1/models` response with the same Models.dev catalog OpenCode uses. When a discovered model matches a catalog provider/model ID, the generated OpenCode config includes the catalog's family, release date, cost, modalities, reasoning/tool/temperature support, interleaved reasoning field, variants, and accurate `limit.context`, `limit.input`, and `limit.output` values.
+The plugin enriches Aperture's `/v1/models` response with legacy or v2 Models.dev catalogs. Matching entries supply limits, modalities, capabilities, reasoning efforts, family, release date and token prices. OpenCode v2 supports multiple context pricing tiers. OpenCode v1 can represent only the 200,000-token tier.
 
 Provider-specific matches take precedence. Provider IDs with an `-x-` suffix use the base ID for Models.dev lookup, so `opencode-go-x-anthropic` and `opencode-go-x-responses` both use the `opencode-go` catalog entry while retaining their separate API compatibility and SDK configuration. An `opencode-go-x-google` provider advertising `gemini_generate_content` uses the same catalog entry and routes through `@ai-sdk/google` at `/v1beta/models/<model>:streamGenerateContent`.
 
@@ -176,7 +179,13 @@ Optional `aperture.json` fields:
 }
 ```
 
-The plugin also honors OpenCode's `OPENCODE_MODELS_URL`, `OPENCODE_MODELS_PATH`, and `OPENCODE_DISABLE_MODELS_FETCH` environment variables.
+The plugin accepts a catalog base URL or a full JSON URL such as
+`https://models.dev/experimental/v2.0/api.json?type=chat`. The default remains
+`https://models.dev/api.json`. A local file takes precedence over HTTP.
+OpenCode's `OPENCODE_MODELS_URL` and `OPENCODE_MODELS_PATH` are also supported.
+`OPENCODE_DISABLE_MODELS_FETCH=1` or `true` disables HTTP fetching while leaving
+local files available. Values `0` and `false` allow fetching. Set
+`disableModelsDev` to `true` to disable both sources.
 
 ## Usage
 

@@ -59,6 +59,61 @@ function createProviders() {
   return { editor, records };
 }
 
+// Host model overrides run after provider discovery and before model transforms.
+function createTransforms() {
+  let providers;
+  let models;
+  let reloaded = false;
+  const published = Promise.withResolvers();
+
+  return {
+    hooks: {
+      event: {
+        async *subscribe({ types, signal }) {
+          assert.deepEqual(types, ["provider.updated"]);
+          await published.promise;
+          yield { type: "provider.updated" };
+          if (!signal.aborted)
+            await new Promise((resolve) =>
+              signal.addEventListener("abort", resolve, { once: true }),
+            );
+        },
+      },
+      provider: {
+        transform: async (callback) => {
+          providers = callback;
+        },
+        reload: async () => {
+          reloaded = true;
+          published.resolve();
+          await new Promise((resolve) => setImmediate(resolve));
+        },
+      },
+      model: {
+        transform: async (callback) => {
+          models = callback;
+
+          return {
+            dispose: async () => {
+              if (models === callback) models = undefined;
+            },
+          };
+        },
+      },
+    },
+    transform(editor, override) {
+      assert.ok(reloaded, "publish providers after asynchronous discovery");
+      providers(editor);
+      override?.(editor);
+      models({
+        provider: editor,
+        get: (providerID, id) => editor.get(providerID)?.models.get(id),
+        update: editor.models.update,
+      });
+    },
+  };
+}
+
 test("v2 publishes reasoning effort variants for custom-provider model identities", async (t) => {
   t.mock.method(console, "error", () => {});
   t.mock.method(globalThis, "fetch", async (input) => {
@@ -77,8 +132,8 @@ test("v2 publishes reasoning effort variants for custom-provider model identitie
       })),
     });
   });
-  let transform;
-  await plugin.setup({
+  const { hooks, transform } = createTransforms();
+  const cleanup = await plugin.setup({
     rpc: { register: async () => ({ dispose: async () => {} }) },
     options: {
       baseUrl: "https://aperture.example",
@@ -86,13 +141,9 @@ test("v2 publishes reasoning effort variants for custom-provider model identitie
       modelsDevUrl: "https://catalog.example",
       disableModelsDev: false,
     },
-    provider: {
-      transform: async (callback) => {
-        transform = callback;
-      },
-      reload: async () => {},
-    },
+    ...hooks,
   });
+  t.after(cleanup);
   const { editor, records } = createProviders();
   await transform(editor);
   await transform(editor);
@@ -206,25 +257,13 @@ test("one package supports v1 server hooks and v2 provider transforms", async (t
     protocols.length,
   );
 
-  let transform;
-  let reloaded = false;
-  await plugin.setup({
+  const { hooks, transform } = createTransforms();
+  const cleanup = await plugin.setup({
     rpc: { register: async () => ({ dispose: async () => {} }) },
     options,
-    provider: {
-      transform: async (callback) => {
-        transform = callback;
-      },
-      reload: async () => {
-        reloaded = true;
-      },
-    },
+    ...hooks,
   });
-  assert.equal(
-    reloaded,
-    true,
-    "publish providers after asynchronous discovery",
-  );
+  t.after(cleanup);
   const { editor: providers, records } = createProviders();
   await transform(providers);
   for (const [id] of protocols) {
@@ -254,6 +293,9 @@ test("one package supports v1 server hooks and v2 provider transforms", async (t
       const { Effect } = await import(
         createRequire(pluginURL).resolve("effect")
       );
+      const { compile } = await import(
+        new URL("./dist/route/client.js", aiPackage)
+      );
       const nativeModel = sdk.model(
         expected.models.model.id,
         provider.settings,
@@ -265,27 +307,16 @@ test("one package supports v1 server hooks and v2 provider transforms", async (t
         messages: [
           { role: "user", content: [{ type: "text", text: "Hello" }] },
         ],
-        generation: { maxTokens: 16 },
+        maxTokens: 16,
       };
-      const body = await Effect.runPromise(
-        nativeModel.route.body.from(request),
-      );
+      const { body, prepared } = await Effect.runPromise(compile(request));
       assert.equal(body.anthropic_version, "vertex-2023-10-16");
       assert.equal(body.model, undefined);
       assert.equal(
-        nativeModel.route.endpoint.path({ request, body }),
-        "/vertex-raw/model:streamRawPredict",
+        prepared.request.url,
+        `${provider.settings.baseURL}/vertex-raw/model:streamRawPredict`,
       );
-      const headers = await Effect.runPromise(
-        nativeModel.route.auth.apply({
-          request,
-          method: "POST",
-          url: provider.settings.baseURL,
-          body: JSON.stringify(body),
-          headers: {},
-        }),
-      );
-      assert.equal(headers.authorization, "Bearer test-key");
+      assert.equal(prepared.request.headers.authorization, "Bearer test-key");
     } else assert.equal(provider.settings.apiKey, "test-key", id);
     assert.equal(provider.activation, "enabled", id);
     if (id === "bedrock") assert.equal(provider.settings.region, "us-east-1");
@@ -293,7 +324,10 @@ test("one package supports v1 server hooks and v2 provider transforms", async (t
     assert.equal(model.modelID, expected.models.model.id, id);
     if (id === "opencode-go-x-google") {
       assert.equal(expected.npm, "@ai-sdk/google");
-      assert.equal(provider.settings.baseURL, "https://aperture.example/v1beta");
+      assert.equal(
+        provider.settings.baseURL,
+        "https://aperture.example/v1beta",
+      );
       assert.equal(model.modelID, "model");
     }
     assert.deepEqual(model.limit, expected.models.model.limit, id);
@@ -390,6 +424,42 @@ test("one package supports v1 server hooks and v2 provider transforms", async (t
     custom.variants.length,
     1,
     "custom SDKs receive no generated variants",
+  );
+
+  const perModel = createProviders();
+  perModel.editor.models.update("aperture-chat", "model", (model) => {
+    model.capabilities = { tools: false, input: [], output: ["audio"] };
+  });
+  perModel.editor.models.update("aperture-responses", "model", (model) => {
+    model.capabilities = { tools: false, input: [], output: [] };
+  });
+  transform(perModel.editor, (editor) => {
+    editor.models.update("aperture-chat", "model", (model) => {
+      model.package = "@opencode/ai/providers/anthropic";
+    });
+    editor.models.update("aperture-responses", "model", (model) => {
+      model.package = "aisdk:custom-sdk";
+      model.variants = [{ id: "manual", body: { custom: true } }];
+    });
+  });
+  assert.equal(
+    perModel.records.get("aperture-responses").models.get("model").capabilities
+      .tools,
+    false,
+  );
+  const changed = perModel.records.get("aperture-chat").models.get("model");
+  assert.deepEqual(changed.capabilities, {
+    tools: false,
+    input: ["text", "image"],
+    output: ["audio"],
+    temperature: false,
+  });
+  assert.deepEqual(changed.variants[0].body, {
+    output_config: { effort: "low" },
+  });
+  assert.deepEqual(
+    perModel.records.get("aperture-responses").models.get("model").variants,
+    [{ id: "manual", body: { custom: true } }],
   );
 
   const { editor: rawOverrides, records: rawRecords } = createProviders();

@@ -270,6 +270,22 @@ test("adds the OpenCode request headers to OpenCode Aperture provider groups", a
       });
     }
 
+    const authored = {
+      "X-OpenCode-Session": "existing-session",
+      "x-opencode-request": "existing-request",
+      "x-opencode-client": "existing-client",
+    };
+    const preserved = { headers: { ...authored } };
+    await plugin["chat.headers"](
+      {
+        sessionID: "ses_test",
+        model: { providerID: "aperture-opencode" },
+        message: { id: "msg_test" },
+      },
+      preserved,
+    );
+    assert.deepEqual(preserved.headers, authored);
+
     const output = { headers: {} };
     await plugin["chat.headers"](
       {

@@ -233,3 +233,154 @@ test("overlapping refreshes share a fetch and publish the provider and model lis
   assert.equal(after.npm, "@ai-sdk/openai-compatible");
   assert.deepEqual(Object.keys(after.models), ["new"]);
 });
+
+test("discovery shares a deadline and skips malformed provider rows independently", async (t) => {
+  const calls = [];
+  const warnings = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ path: new URL(url).pathname, signal: init.signal });
+    if (url.endsWith("/api/providers"))
+      return Response.json([
+        null,
+        { id: 3 },
+        { id: "   " },
+        { id: "bad", compatibility: { openai_responses: "false" } },
+        { id: " good ", compatibility: { anthropic_messages: true } },
+      ]);
+    return Response.json({
+      data: ["bad", "good"].map((id) => makeModel({ id })),
+    });
+  });
+  const hooks = await TailscaleAperturePlugin(
+    {
+      ...input,
+      client: {
+        ...input.client,
+        app: {
+          log: async ({ body }) => {
+            if (body.level === "warn") warnings.push(body.message);
+          },
+        },
+      },
+    },
+    { ...options, disableModelsDev: true },
+  );
+  const config = {};
+  await hooks.config(config);
+  assert.equal(calls.length, 4);
+  for (const i of [0, 2]) {
+    assert.equal(calls[i].path, "/api/providers");
+    assert.equal(calls[i + 1].path, "/v1/models");
+    assert.ok(calls[i].signal);
+    assert.equal(calls[i].signal, calls[i + 1].signal);
+  }
+  assert.notEqual(calls[0].signal, calls[2].signal);
+  assert.equal(config.provider["aperture-good"].npm, "@ai-sdk/anthropic");
+  assert.equal(
+    config.provider["aperture-bad"].npm,
+    "@ai-sdk/openai-compatible",
+  );
+  assert.ok(
+    warnings.some((message) =>
+      message.includes("Skipped 4 invalid Aperture provider"),
+    ),
+  );
+});
+
+test("fetch flag accepts boolean strings and leaves local catalog access available", async (t) => {
+  const previous = process.env.OPENCODE_DISABLE_MODELS_FETCH;
+  t.after(() => {
+    if (previous === undefined)
+      delete process.env.OPENCODE_DISABLE_MODELS_FETCH;
+    else process.env.OPENCODE_DISABLE_MODELS_FETCH = previous;
+  });
+  const directory = await mkdtemp(join(tmpdir(), "aperture-v2-catalog-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "models.json");
+  const catalog = {
+    host: {
+      id: "host",
+      name: "Host",
+      models: {
+        sample: {
+          id: "sample",
+          name: "Sample",
+          capabilities: {
+            tools: { supported: false },
+            reasoning: { supported: true, effort: ["low", "high"] },
+            temperature: false,
+          },
+          api: {
+            "chat-completions": {
+              compatibility: { reasoning_field: "reasoning_details" },
+            },
+          },
+          limit: { context: 32000, output: 2000 },
+          modalities: {
+            input: ["text", "image/png", "image/jpeg", "application/pdf"],
+            output: ["text"],
+          },
+          cost: {
+            text: {
+              input: {
+                price: 2,
+                cache: { read: 1, write: { short: 4 } },
+                overrides: [{ when: { context: { gt: 200000 } }, price: 5 }],
+              },
+              output: {
+                price: 3,
+                overrides: [{ when: { context: { gt: 200000 } }, price: 6 }],
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  await writeFile(path, JSON.stringify(catalog));
+  const modelsDevUrl =
+    "https://catalog.example/experimental/v2.0/api.json?type=chat";
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.endsWith("/api/providers")) return Response.json([]);
+    if (url.endsWith("/v1/models"))
+      return Response.json({ data: [makeModel({ id: "host" })] });
+    urls.push(url);
+    return Response.json(catalog);
+  });
+  for (const [flag, file, enabled] of [
+    ["false", false, true],
+    ["0", false, true],
+    ["TRUE", false, false],
+    ["1", false, false],
+    ["1", true, true],
+  ]) {
+    process.env.OPENCODE_DISABLE_MODELS_FETCH = flag;
+    const hooks = await TailscaleAperturePlugin(input, {
+      ...options,
+      modelsDevUrl,
+      modelsDevPath: file ? path : "",
+      disableModelsDev: false,
+    });
+    const config = {};
+    await hooks.config(config);
+    const model = config.provider["aperture-host"].models.sample;
+    assert.equal(model.reasoning, enabled);
+    if (!enabled) continue;
+    assert.equal(model.tool_call, false);
+    assert.equal(model.temperature, false);
+    assert.equal(model.attachment, true);
+    assert.deepEqual(model.modalities.input, ["text", "image", "pdf"]);
+    assert.deepEqual(Object.keys(model.variants), ["low", "high"]);
+    assert.deepEqual(model.interleaved, { field: "reasoning_details" });
+    assert.equal(model.limit.context, 32000);
+    assert.deepEqual(model.cost, {
+      input: 2,
+      output: 3,
+      cache_read: 1,
+      cache_write: 4,
+      context_over_200k: { input: 5, output: 6, cache_read: 1, cache_write: 4 },
+    });
+  }
+  assert.deepEqual(urls, [modelsDevUrl, modelsDevUrl]);
+});

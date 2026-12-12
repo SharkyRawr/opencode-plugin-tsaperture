@@ -1,6 +1,6 @@
 {
   "name": "opencode-plugin-tsaperture",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "description": "OpenCode plugin to automatically populate models from Tailscale Aperture API",
   "homepage": "https://github.com/SharkyRawr/opencode-plugin-tsaperture",
   "repository": {
@@ -40,15 +40,26 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@opencode-ai/plugin": "^1.19.5",
-    "@opencode/plugin": "^2.2.6"
+    "@opencode-ai/plugin": "^1.19.6",
+    "@opencode/plugin": "^2.5.1"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.6",
-    "@types/node": "^26.6.6",
+    "@biomejs/biome": "^2.6.10",
+    "@opencode/cli": "^2.5.1",
+    "@types/node": "^26.6.12",
+    "opencode-ai": "^1.19.6",
     "typescript": "^7.0.2"
   },
   "peerDependencies": {
-    "opencode-ai": "^1.4.0 || ^2.0.0"
+    "@opencode/cli": "^2.5.1",
+    "opencode-ai": "^1.19.6"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/cli": {
+      "optional": true
+    },
+    "opencode-ai": {
+      "optional": true
+    }
   }
 }

@@ -1,4 +1,5 @@
 allowBuilds:
+  '@opencode/cli': true
   msgpackr-extract: true
   opencode-ai: true
   protobufjs: false
